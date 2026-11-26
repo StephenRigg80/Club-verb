@@ -1,0 +1,26 @@
+name: Build Club Verb (macOS VST3)
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: brew install ninja
+      - name: Configure (universal: Apple Silicon + Intel)
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Ad-hoc sign and zip
+        run: |
+          cd build/ClubVerb_artefacts/Release/VST3
+          codesign --force --deep -s - "Club Verb.vst3"
+          ditto -c -k --sequesterRsrc --keepParent "Club Verb.vst3" "$GITHUB_WORKSPACE/ClubVerb-macOS-VST3.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClubVerb-macOS-VST3
+          path: ClubVerb-macOS-VST3.zip
