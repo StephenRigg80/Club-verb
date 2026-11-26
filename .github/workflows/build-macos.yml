@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Ninja
         run: brew install ninja
-      - name: Configure (universal: Apple Silicon + Intel)
+      - name: Configure universal build for Apple Silicon and Intel
         run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
       - name: Build
         run: cmake --build build --config Release
