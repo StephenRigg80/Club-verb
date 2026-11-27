@@ -114,7 +114,8 @@ struct ReverbDisplay : public DisplayBase
 
         g.setFont (FontOptions (10.5f, Font::bold).withKerningFactor (0.08f));
         g.setColour (Colours::white.withAlpha (0.45f));
-        g.drawText ("ROOM RESPONSE", head, Justification::centredLeft);
+        const int type = (int) (get ("type") + 0.5f);
+        g.drawText (type == 1 ? "PLATE RESPONSE" : type == 2 ? "SPRING RESPONSE" : "ROOM RESPONSE", head, Justification::centredLeft);
         g.setColour (amber);
         g.drawText ("RT60  " + String (decay, 2) + " s", head, Justification::centredRight);
 
@@ -152,9 +153,23 @@ struct ReverbDisplay : public DisplayBase
         g.setColour (amber);
         g.strokePath (line, PathStrokeType (2.0f, PathStrokeType::curved, PathStrokeType::rounded));
 
-        // early reflections
-        static constexpr float taps[8] = { 5.3f, 11.7f, 17.9f, 23.3f, 31.1f, 41.3f, 53.9f, 67.7f };
-        if (er > 0.01f)
+        if (type == 2)
+        {
+            // spring: repeating chirps every trip around the loop, fading with the decay
+            const float loop = clubverb::ClubReverb::springBaseMsL * 0.001f * (0.4f + 0.6f * size);
+            for (int k = 1; k < 80; ++k)
+            {
+                const float dt = (float) k * loop;
+                if (dt > decay) break;
+                const float t = pre + dt;
+                g.setColour (Colours::white.withAlpha (0.85f));
+                g.drawLine (X (t), Y (-60), X (t), Y (-60.0f * dt / decay), 1.5f);
+            }
+        }
+        else if (er > 0.01f)
+        {
+            // early reflections
+            static constexpr float taps[8] = { 5.3f, 11.7f, 17.9f, 23.3f, 31.1f, 41.3f, 53.9f, 67.7f };
             for (int k = 0; k < 8; ++k)
             {
                 const float gdb = jmax (-60.0f, Decibels::gainToDecibels (er * 0.9f * std::pow (0.8f, (float) k)) - 6.0f);
@@ -162,6 +177,7 @@ struct ReverbDisplay : public DisplayBase
                 g.setColour (Colours::white.withAlpha (0.85f));
                 g.drawLine (X (t), Y (-60), X (t), Y (gdb), 1.5f);
             }
+        }
 
         // pre-delay marker
         g.setColour (Colours::white.withAlpha (0.3f));
@@ -169,10 +185,14 @@ struct ReverbDisplay : public DisplayBase
     }
 };
 
-// Live EQ curve (the five filters after the reverb, combined).
+// Live, interactive EQ graph (the five filters after the reverb, combined).
+// Drag a point to change it: low cut / high cut move sideways, shelves move up and down,
+// the mid point moves both ways, mouse wheel over it changes Q, double-click resets a point.
 struct EqDisplay : public DisplayBase
 {
     using DisplayBase::DisplayBase;
+    static constexpr float range = 15.0f;
+
     static double mag (const clubverb::Biquad& b, double w)
     {
         const std::complex<double> z1 = std::polar (1.0, -w), z2 = std::polar (1.0, -2.0 * w);
@@ -180,12 +200,113 @@ struct EqDisplay : public DisplayBase
         const auto den = 1.0 + (double) b.a1 * z1 + (double) b.a2 * z2;
         return std::abs (num / den);
     }
+
+    juce::Rectangle<float> plotRect() const
+    {
+        auto p = getLocalBounds().toFloat().reduced (12.0f, 10.0f);
+        p.removeFromTop (20.0f);
+        p.removeFromBottom (14.0f);
+        return p;
+    }
+    static float xOf (double hz, juce::Rectangle<float> p) { return p.getX() + p.getWidth() * (float) (std::log (hz / 20.0) / std::log (1000.0)); }
+    static float yOf (float db, juce::Rectangle<float> p) { return p.getCentreY() - p.getHeight() * 0.5f * juce::jlimit (-1.0f, 1.0f, db / range); }
+    static double hzOf (float x, juce::Rectangle<float> p) { return 20.0 * std::pow (1000.0, (double) juce::jlimit (0.0f, 1.0f, (x - p.getX()) / p.getWidth())); }
+
+    juce::Point<float> nodePos (int i, juce::Rectangle<float> p) const
+    {
+        switch (i)
+        {
+            case 0:  return { xOf (get ("lowcut"), p), yOf (13.0f, p) };
+            case 1:  return { xOf (250.0, p), yOf (get ("lowshelf"), p) };
+            case 2:  return { xOf (get ("midfreq"), p), yOf (get ("midgain"), p) };
+            case 3:  return { xOf (6000.0, p), yOf (get ("highshelf"), p) };
+            default: return { xOf (get ("highcut"), p), yOf (13.0f, p) };
+        }
+    }
+    static const char* nodeName (int i) { static const char* n[] = { "LOW CUT", "LOW SHELF", "MID", "HIGH SHELF", "HIGH CUT" }; return n[i]; }
+    std::vector<juce::RangedAudioParameter*> nodeParams (int i) const
+    {
+        auto P = [this] (const char* id) { return apvts.getParameter (id); };
+        switch (i)
+        {
+            case 0:  return { P ("lowcut") };
+            case 1:  return { P ("lowshelf") };
+            case 2:  return { P ("midfreq"), P ("midgain") };
+            case 3:  return { P ("highshelf") };
+            default: return { P ("highcut") };
+        }
+    }
+    void setPlain (const char* id, float v) { auto* p = apvts.getParameter (id); p->setValueNotifyingHost (p->convertTo0to1 (v)); }
+
+    int hitNode (juce::Point<float> pos) const
+    {
+        auto p = plotRect();
+        int best = -1; float bestD = 13.0f;
+        for (int i = 0; i < 5; ++i)
+        {
+            const float d = nodePos (i, p).getDistanceFrom (pos);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        return best;
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        hover = hitNode (e.position);
+        setMouseCursor (hover >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+    }
+    void mouseExit (const juce::MouseEvent&) override { if (drag < 0) hover = -1; }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        drag = hitNode (e.position);
+        if (drag < 0) return;
+        active = nodeParams (drag);
+        for (auto* p : active) p->beginChangeGesture();
+        mouseDrag (e);
+    }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (drag < 0) return;
+        auto p = plotRect();
+        const float gain = juce::jlimit (-12.0f, 12.0f, (p.getCentreY() - e.position.y) / (p.getHeight() * 0.5f) * range);
+        const float hz = (float) hzOf (e.position.x, p);
+        switch (drag)
+        {
+            case 0: setPlain ("lowcut", hz); break;
+            case 1: setPlain ("lowshelf", gain); break;
+            case 2: setPlain ("midfreq", hz); setPlain ("midgain", gain); break;
+            case 3: setPlain ("highshelf", gain); break;
+            default: setPlain ("highcut", hz); break;
+        }
+    }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        for (auto* p : active) p->endChangeGesture();
+        active.clear();
+        drag = -1;
+        hover = hitNode (e.position);
+    }
+    void mouseDoubleClick (const juce::MouseEvent& e) override
+    {
+        const int n = hitNode (e.position);
+        if (n < 0) return;
+        for (auto* p : nodeParams (n)) { p->beginChangeGesture(); p->setValueNotifyingHost (p->getDefaultValue()); p->endChangeGesture(); }
+    }
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        if (hitNode (e.position) != 2) { Component::mouseWheelMove (e, w); return; }
+        auto* q = apvts.getParameter ("midq");
+        q->beginChangeGesture();
+        setPlain ("midq", get ("midq") * std::exp (w.deltaY * 1.2f));
+        q->endChangeGesture();
+    }
+
     void paint (juce::Graphics& g) override
     {
         using namespace juce;
         using T = clubverb::Biquad::Type;
         auto b = getLocalBounds().toFloat();
-        g.setColour (ink); g.fillRoundedRectangle (b, 8.0f);
+        g.setColour (ui::ink); g.fillRoundedRectangle (b, 8.0f);
         g.setColour (Colours::white.withAlpha (0.07f)); g.drawRoundedRectangle (b.reduced (0.5f), 8.0f, 1.0f);
 
         const double fs = 48000.0, q = 0.7071;
@@ -196,17 +317,16 @@ struct EqDisplay : public DisplayBase
         f[3].set (T::HighShelf, fs, 6000.0, q, get ("highshelf"));
         f[4].set (T::LowPass, fs, get ("highcut"), q, 0.0);
 
-        auto plot = b.reduced (12.0f, 10.0f);
-        auto head = plot.removeFromTop (14.0f);
-        plot.removeFromTop (6.0f);
-        auto foot = plot.removeFromBottom (14.0f);
+        auto plot = plotRect();
+        auto head = Rectangle<float> (b.getX() + 12.0f, b.getY() + 10.0f, b.getWidth() - 24.0f, 14.0f);
+        auto foot = Rectangle<float> (plot.getX(), plot.getBottom(), plot.getWidth(), 14.0f);
+
         g.setFont (FontOptions (10.5f, Font::bold).withKerningFactor (0.08f));
         g.setColour (Colours::white.withAlpha (0.45f));
-        g.drawText ("EQ CURVE", head, Justification::centredLeft);
+        if (hover < 0 && drag < 0) g.drawText ("EQ  -  DRAG THE POINTS", head, Justification::centredLeft);
 
-        const float range = 15.0f;
-        auto Y = [&] (float db) { return plot.getCentreY() - plot.getHeight() * 0.5f * jlimit (-1.0f, 1.0f, db / range); };
-        auto X = [&] (double hz) { return plot.getX() + plot.getWidth() * (float) (std::log (hz / 20.0) / std::log (1000.0)); };
+        auto Y = [&] (float db) { return yOf (db, plot); };
+        auto X = [&] (double hz) { return xOf (hz, plot); };
 
         g.setFont (FontOptions (9.5f));
         for (float db : { -12.0f, -6.0f, 0.0f, 6.0f, 12.0f })
@@ -236,11 +356,86 @@ struct EqDisplay : public DisplayBase
         }
         Path area (curve);
         area.lineTo (plot.getRight(), Y (0)); area.lineTo (plot.getX(), Y (0)); area.closeSubPath();
-        g.setGradientFill (ColourGradient (teal.withAlpha (0.28f), 0, plot.getY(), teal.withAlpha (0.02f), 0, plot.getBottom(), false));
+        g.setGradientFill (ColourGradient (ui::teal.withAlpha (0.28f), 0, plot.getY(), ui::teal.withAlpha (0.02f), 0, plot.getBottom(), false));
         g.fillPath (area);
-        g.setColour (teal);
+        g.setColour (ui::teal);
         g.strokePath (curve, PathStrokeType (2.0f, PathStrokeType::curved, PathStrokeType::rounded));
+
+        // draggable points (cut filters are diamonds on the top row, with a guide line)
+        for (int i = 0; i < 5; ++i)
+        {
+            const auto c = nodePos (i, plot);
+            const bool lit = (i == hover || i == drag);
+            const bool isCut = (i == 0 || i == 4);
+            if (isCut)
+            {
+                g.setColour (ui::teal.withAlpha (lit ? 0.5f : 0.22f));
+                for (float yy = c.y + 8.0f; yy < plot.getBottom(); yy += 6.0f) g.fillRect (c.x - 0.5f, yy, 1.0f, 3.0f);
+            }
+            if (lit) { g.setColour (ui::teal.withAlpha (0.25f)); g.fillEllipse (c.x - 12, c.y - 12, 24, 24); }
+            Path shape;
+            if (isCut) { shape.addQuadrilateral (c.x, c.y - 7.5f, c.x + 7.5f, c.y, c.x, c.y + 7.5f, c.x - 7.5f, c.y); }
+            else       { shape.addEllipse (c.x - 6, c.y - 6, 12, 12); }
+            g.setColour (lit ? ui::teal : ui::ink);
+            g.fillPath (shape);
+            g.setColour (ui::teal);
+            g.strokePath (shape, PathStrokeType (2.0f));
+        }
+
+        const int shown = drag >= 0 ? drag : hover;
+        if (shown >= 0)
+        {
+            auto hzText = [] (float v) { return v >= 1000.0f ? String (v / 1000.0f, 2) + " kHz" : String (roundToInt (v)) + " Hz"; };
+            String t = String (nodeName (shown)) + "  ";
+            if (shown == 0) t << hzText (get ("lowcut"));
+            else if (shown == 4) t << hzText (get ("highcut"));
+            else if (shown == 1) t << String (get ("lowshelf"), 1) << " dB";
+            else if (shown == 3) t << String (get ("highshelf"), 1) << " dB";
+            else t << hzText (get ("midfreq")) << "  " << String (get ("midgain"), 1) << " dB  Q " << String (get ("midq"), 2);
+            g.setColour (ui::teal);
+            g.drawText (t, head, Justification::centredRight);
+        }
     }
+
+private:
+    int hover = -1, drag = -1;
+    std::vector<juce::RangedAudioParameter*> active;
+};
+
+// Three-way switch for the reverb type (Room / Plate / Spring).
+struct TypeSelector : public juce::Component
+{
+    explicit TypeSelector (juce::AudioProcessorValueTreeState& s)
+        : attach (*s.getParameter ("type"), [this] (float v) { index = (int) (v + 0.5f); repaint(); })
+    {
+        attach.sendInitialUpdate();
+    }
+    void paint (juce::Graphics& g) override
+    {
+        using namespace juce;
+        auto r = getLocalBounds().toFloat();
+        g.setColour (Colour (0xff12101a)); g.fillRoundedRectangle (r, r.getHeight() * 0.5f);
+        g.setColour (Colours::white.withAlpha (0.1f)); g.drawRoundedRectangle (r.reduced (0.5f), r.getHeight() * 0.5f, 1.0f);
+        const char* names[3] = { "ROOM", "PLATE", "SPRING" };
+        const float w = r.getWidth() / 3.0f;
+        for (int i = 0; i < 3; ++i)
+        {
+            auto seg = Rectangle<float> (r.getX() + w * (float) i, r.getY(), w, r.getHeight()).reduced (2.0f);
+            if (i == index)
+            {
+                g.setColour (ui::amber); g.fillRoundedRectangle (seg, seg.getHeight() * 0.5f);
+            }
+            g.setColour (i == index ? Colour (0xff17141d) : Colours::white.withAlpha (0.6f));
+            g.setFont (FontOptions (11.0f, Font::bold).withKerningFactor (0.1f));
+            g.drawText (names[i], seg, Justification::centred);
+        }
+    }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        attach.setValueAsCompleteGesture ((float) juce::jlimit (0, 2, (int) (e.position.x / (getWidth() / 3.0f))));
+    }
+    int index = 0;
+    juce::ParameterAttachment attach;
 };
 } // namespace ui
 
@@ -268,6 +463,8 @@ private:
     std::vector<std::unique_ptr<Knob>> reverbKnobs, eqKnobs;
     ui::ReverbDisplay reverbDisplay;
     ui::EqDisplay eqDisplay;
+    ui::TypeSelector typeSelector;
+    juce::ComboBox presetBox;
     juce::ToggleButton eqAllButton { "EQ DRY TOO" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> eqAllAttach;
     juce::Rectangle<int> reverbPanel, eqPanel;

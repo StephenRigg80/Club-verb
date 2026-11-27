@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Dsp.h"
+#include "Presets.h"
 
 class ClubVerbProcessor : public juce::AudioProcessor
 {
@@ -21,10 +22,13 @@ public:
     bool producesMidi() const override { return false; }
     double getTailLengthSeconds() const override { return 6.0; }
 
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram (int) override {}
-    const juce::String getProgramName (int) override { return {}; }
+    int getNumPrograms() override { return (int) clubverb::presets().size(); }
+    int getCurrentProgram() override { return currentProgram; }
+    void setCurrentProgram (int) override;
+    const juce::String getProgramName (int i) override
+    {
+        return (i >= 0 && i < getNumPrograms()) ? juce::String (clubverb::presets()[(size_t) i].name) : juce::String();
+    }
     void changeProgramName (int, const juce::String&) override {}
 
     void getStateInformation (juce::MemoryBlock&) override;
@@ -49,6 +53,7 @@ private:
     clubverb::Biquad lowCut, lowShelf, mid, highShelf, highCut;
     juce::SmoothedValue<float> mixSm, outSm;
     double sr = 44100.0;
+    int currentProgram = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ClubVerbProcessor)
 };

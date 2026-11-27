@@ -24,6 +24,7 @@ AudioProcessorValueTreeState::ParameterLayout ClubVerbProcessor::createLayout()
 
     std::vector<std::unique_ptr<RangedAudioParameter>> p;
     // --- reverb
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "type", 1 }, "Type", StringArray { "Room", "Plate", "Spring" }, 0));
     p.push_back (std::make_unique<FP> (ParameterID { "size", 1 }, "Size", NormalisableRange<float> (0.3f, 1.5f), 0.55f, Attr().withStringFromValueFunction (pctText)));
     p.push_back (std::make_unique<FP> (ParameterID { "decay", 1 }, "Decay", skewed (0.2f, 5.0f, 1.2f), 0.9f, Attr().withStringFromValueFunction (secText)));
     p.push_back (std::make_unique<FP> (ParameterID { "predelay", 1 }, "Pre-delay", NormalisableRange<float> (0.0f, 100.0f), 12.0f, Attr().withStringFromValueFunction (msText)));
@@ -83,6 +84,7 @@ void ClubVerbProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
     if (buffer.getNumChannels() < 2) return;
 
     clubverb::ClubReverb::Params rp;
+    rp.type = (int) (param ("type") + 0.5f);
     rp.size = param ("size");
     rp.decay = param ("decay");
     rp.preDelayMs = param ("predelay");
@@ -118,6 +120,23 @@ void ClubVerbProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
         l[i] = ol * og;
         r[i] = orr * og;
     }
+}
+
+void ClubVerbProcessor::setCurrentProgram (int index)
+{
+    if (index < 0 || index >= getNumPrograms()) return;
+    currentProgram = index;
+    const auto& pr = clubverb::presets()[(size_t) index];
+    auto set = [this] (const char* id, float v)
+    {
+        if (auto* prm = apvts.getParameter (id)) prm->setValueNotifyingHost (prm->convertTo0to1 (v));
+    };
+    set ("type", (float) pr.type);
+    set ("size", pr.size);       set ("decay", pr.decay);       set ("predelay", pr.predelay);
+    set ("damping", pr.damping); set ("early", pr.early);       set ("mix", pr.mix);
+    set ("lowcut", pr.lowcut);   set ("lowshelf", pr.lowshelf); set ("midfreq", pr.midfreq);
+    set ("midgain", pr.midgain); set ("midq", pr.midq);         set ("highshelf", pr.highshelf);
+    set ("highcut", pr.highcut); set ("output", pr.output);     set ("eqall", 0.0f);
 }
 
 void ClubVerbProcessor::getStateInformation (MemoryBlock& dest)

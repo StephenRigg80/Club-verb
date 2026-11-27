@@ -3,7 +3,7 @@
 using namespace juce;
 
 ClubVerbEditor::ClubVerbEditor (ClubVerbProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), reverbDisplay (p.apvts), eqDisplay (p.apvts)
+    : AudioProcessorEditor (&p), proc (p), reverbDisplay (p.apvts), eqDisplay (p.apvts), typeSelector (p.apvts)
 {
     setLookAndFeel (&laf);
 
@@ -22,6 +22,26 @@ ClubVerbEditor::ClubVerbEditor (ClubVerbProcessor& p)
     addKnob (eqKnobs, "highshelf", "High Shelf", ui::teal);
     addKnob (eqKnobs, "highcut", "High Cut", ui::teal);
     addKnob (eqKnobs, "output", "Output", ui::teal);
+
+    addAndMakeVisible (typeSelector);
+    addAndMakeVisible (presetBox);
+    {
+        const char* groups[3] = { "ROOMS", "PLATES", "SPRINGS" };
+        int lastType = -1;
+        for (int i = 0; i < proc.getNumPrograms(); ++i)
+        {
+            const int t = clubverb::presets()[(size_t) i].type;
+            if (t != lastType) { if (lastType >= 0) presetBox.addSeparator(); presetBox.addSectionHeading (groups[t]); lastType = t; }
+            presetBox.addItem (proc.getProgramName (i), i + 1);
+        }
+    }
+    presetBox.setTextWhenNothingSelected ("Choose a preset...");
+    presetBox.setSelectedId (proc.getCurrentProgram() + 1, dontSendNotification);
+    presetBox.setColour (ComboBox::backgroundColourId, Colour (0xff12101a));
+    presetBox.setColour (ComboBox::outlineColourId, Colours::white.withAlpha (0.12f));
+    presetBox.setColour (ComboBox::textColourId, Colours::white.withAlpha (0.9f));
+    presetBox.setColour (ComboBox::arrowColourId, ui::amber);
+    presetBox.onChange = [this] { proc.setCurrentProgram (presetBox.getSelectedId() - 1); };
 
     addAndMakeVisible (reverbDisplay);
     addAndMakeVisible (eqDisplay);
@@ -75,9 +95,12 @@ void ClubVerbEditor::paint (Graphics& g)
     g.drawText ("CLUB VERB", 22, 8, 320, 38, Justification::centredLeft);
     g.setColour (Colours::white.withAlpha (0.4f));
     g.setFont (FontOptions (11.0f, Font::bold).withKerningFactor (0.18f));
-    g.drawText ("LIVE ROOM REVERB  >  EQ", 24, 40, 320, 14, Justification::centredLeft);
+    g.drawText ("ROOM  /  PLATE  /  SPRING   >   EQ", 24, 40, 320, 14, Justification::centredLeft);
     g.setColour (ui::amber.withAlpha (0.8f));
     g.fillRoundedRectangle (22.0f, 56.0f, 56.0f, 2.0f, 1.0f);
+    g.setColour (Colours::white.withAlpha (0.4f));
+    g.setFont (FontOptions (11.0f, Font::bold).withKerningFactor (0.18f));
+    g.drawText ("PRESET", getWidth() - 14 - 250 - 60, 18, 56, 28, Justification::centredRight);
 
     auto panel = [&] (Rectangle<int> r, Colour accent, const String& title)
     {
@@ -108,6 +131,8 @@ void ClubVerbEditor::resized()
 
     inner = eqPanel.reduced (12);
     inner.removeFromTop (24);
+    presetBox.setBounds (getWidth() - 14 - 250, 18, 250, 28);
+    typeSelector.setBounds (reverbPanel.getRight() - 14 - 220, reverbPanel.getY() + 8, 220, 24);
     eqAllButton.setBounds (eqPanel.getRight() - 170, eqPanel.getY() + 8, 156, 22);
     eqDisplay.setBounds (inner.removeFromLeft (270));
     inner.removeFromLeft (12);
