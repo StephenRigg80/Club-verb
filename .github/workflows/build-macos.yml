@@ -1,11 +1,11 @@
-name: Build Club Verb (macOS VST3)
+name: Build Club Verb (VST3)
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
 
 jobs:
-  build:
+  macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,3 +24,21 @@ jobs:
         with:
           name: ClubVerb-macOS-VST3
           path: ClubVerb-macOS-VST3.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S ClubVerb-source/ClubVerb -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Zip
+        shell: pwsh
+        run: |
+          cd build/ClubVerb_artefacts/Release/VST3
+          Compress-Archive -Path "Club Verb.vst3" -DestinationPath "$env:GITHUB_WORKSPACE/ClubVerb-Windows-VST3.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClubVerb-Windows-VST3
+          path: ClubVerb-Windows-VST3.zip
