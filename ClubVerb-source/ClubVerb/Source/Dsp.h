@@ -87,17 +87,69 @@ struct Biquad
     float z1[2] = { 0, 0 }, z2[2] = { 0, 0 };
 };
 
-// Small-room "live club" reverb:
-//   dry -> early reflections (multi-tap, different per side)
-//       -> pre-delay -> 8-line feedback delay network (Hadamard mix,
-//          per-line decay for a given RT60, high-frequency damping, slow modulation)
+// Schroeder allpass used for diffusion.
+struct Allpass
+{
+    void prepare (int maxSamples) { d.prepare (maxSamples); }
+    void clear() { d.clear(); }
+    inline float process (float x, float delaySamples, float g)
+    {
+        const float dl = d.read (std::max (1.0f, delaySamples - 1.0f));
+        const float w = x + g * dl;
+        d.push (w);
+        return dl - g * w;
+    }
+    DelayLine d;
+};
+
+// One "spring": a feedback delay containing a long chain of allpass filters.
+// The allpass chain delays low frequencies more than high ones, which is what makes
+// the characteristic chirpy "drip" of a spring tank when it repeats around the loop.
+struct Spring
+{
+    static constexpr int numStages = 36;
+
+    void prepare (int maxSamples) { dl.prepare (maxSamples); reset(); }
+    void reset()
+    {
+        dl.clear();
+        std::fill (std::begin (s), std::end (s), 0.0f);
+        fb = hpState = lpState = 0.0f;
+    }
+    inline float run (float in, float loopSamples, float g, float dampCoef, float hpCoef)
+    {
+        dl.push (in + fb);
+        float y = dl.read (std::max (1.0f, loopSamples - 1.0f));
+        for (int i = 0; i < numStages; ++i)
+        {
+            const float o = coef * y + s[i];
+            s[i] = y - coef * o;
+            y = o;
+        }
+        hpState += hpCoef * (y - hpState);   // roll off the lows
+        y -= hpState;
+        lpState += dampCoef * (y - lpState); // roll off the highs
+        fb = lpState * g;
+        return lpState;
+    }
+    DelayLine dl;
+    float s[numStages] {};
+    float coef = 0.68f, fb = 0, hpState = 0, lpState = 0;
+};
+
+// Three reverb engines sharing one signal path:
+//   Room   - tight early reflections + short damped 8-line feedback network (live club)
+//   Plate  - same network with shorter lines, input diffusion and more modulation: dense and bright
+//   Spring - two dispersive feedback loops (one per side): the "boing/drip" of a spring tank
+// Early reflections and pre-delay are available in every mode.
 class ClubReverb
 {
 public:
     static constexpr int N = 8;
     static constexpr int numTaps = 8;
+    enum Type { Room = 0, Plate = 1, Spring_ = 2 };
 
-    struct Params { float size = 0.55f, decay = 0.9f, preDelayMs = 12.0f, dampHz = 4500.0f, earlyLevel = 0.6f; };
+    struct Params { int type = 0; float size = 0.55f, decay = 0.9f, preDelayMs = 12.0f, dampHz = 4500.0f, earlyLevel = 0.6f; };
 
     void prepare (double sampleRate)
     {
@@ -106,6 +158,8 @@ public:
         for (auto& l : lines) l.prepare (maxSamples);
         erL.prepare (maxSamples); erR.prepare (maxSamples);
         preL.prepare (maxSamples); preR.prepare (maxSamples);
+        apL1.prepare (maxSamples); apL2.prepare (maxSamples); apR1.prepare (maxSamples); apR2.prepare (maxSamples);
+        springL.prepare (maxSamples); springR.prepare (maxSamples);
         sizeSm.reset (fs, 0.08); preSm.reset (fs, 0.08);
         sizeSm.setCurrentAndTargetValue (params.size);
         preSm.setCurrentAndTargetValue (params.preDelayMs);
@@ -115,34 +169,56 @@ public:
             phase[i] = (float) i * 0.7f;
             phaseInc[i] = (float) (twoPi * (0.11 + 0.037 * i) / fs);
         }
-        modDepth = (float) (0.0004 * fs);   // ~0.4 ms of movement
+        hpCoef = 1.0f - std::exp (-2.0f * juce::MathConstants<float>::pi * 140.0f / (float) fs);
+        fadeStep = 1.0f / (0.02f * (float) fs);
+        modeGain = 1.0f;
+        firstSet = true;
+        mode = params.type;
         reset();
-        setParams (params);
+        updateGains();
     }
 
     void reset()
     {
         for (auto& l : lines) l.clear();
         erL.clear(); erR.clear(); preL.clear(); preR.clear();
+        apL1.clear(); apL2.clear(); apR1.clear(); apR2.clear();
+        springL.reset(); springR.reset();
         lp.fill (0.0f);
     }
 
     void setParams (const Params& p)
     {
         params = p;
+        if (firstSet)
+        {
+            mode = p.type; firstSet = false;
+            sizeSm.setCurrentAndTargetValue (p.size);
+            preSm.setCurrentAndTargetValue (p.preDelayMs);
+        }
         sizeSm.setTargetValue (p.size);
         preSm.setTargetValue (p.preDelayMs);
         dampCoef = 1.0f - std::exp (-2.0f * juce::MathConstants<float>::pi * p.dampHz / (float) fs);
-        const float rt = std::max (0.1f, p.decay) * 1.13f;   // compensates measured ~12% short RT60
-        for (int i = 0; i < N; ++i)
-        {
-            const float sec = baseMs[i] * 0.001f * p.size;
-            gain[i] = std::pow (10.0f, -3.0f * sec / rt);
-        }
+        updateGains();
     }
 
     void process (float inL, float inR, float& outL, float& outR)
     {
+        // switching type: fade out, clear, fade in
+        if (params.type != mode)
+        {
+            modeGain -= fadeStep;
+            if (modeGain <= 0.0f)
+            {
+                modeGain = 0.0f;
+                mode = params.type;
+                reset();
+                updateGains();
+            }
+        }
+        else if (modeGain < 1.0f)
+            modeGain = std::min (1.0f, modeGain + fadeStep);
+
         const float size = sizeSm.getNextValue();
         const float pdSamples = std::max (0.0f, preSm.getNextValue() * 0.001f * (float) fs);
         const float msToSamp = 0.001f * (float) fs;
@@ -160,36 +236,73 @@ public:
 
         // pre-delay into the tail
         preL.push (inL); preR.push (inR);
-        const float xl = preL.read (pdSamples), xr = preR.read (pdSamples);
+        float xl = preL.read (pdSamples), xr = preR.read (pdSamples);
 
-        float d[N], v[N];
-        for (int i = 0; i < N; ++i)
+        float tailL = 0, tailR = 0;
+
+        if (mode == Spring_)
         {
-            const float mod = std::sin (phase[i]);
-            phase[i] += phaseInc[i];
-            if (phase[i] > juce::MathConstants<float>::twoPi) phase[i] -= juce::MathConstants<float>::twoPi;
-            const float len = baseMs[i] * msToSamp * size + mod * modDepth;
-            d[i] = lines[(size_t) i].read (std::max (1.0f, len - 1.0f));
-            lp[(size_t) i] += dampCoef * (d[i] - lp[(size_t) i]);
-            v[i] = lp[(size_t) i] * gain[i];
+            const float sl = xl * 0.6f + xr * 0.4f, sr = xl * 0.4f + xr * 0.6f;
+            const float loopL = springBaseMsL * (0.4f + 0.6f * size) * msToSamp;
+            const float loopR = springBaseMsR * (0.4f + 0.6f * size) * msToSamp;
+            tailL = springL.run (sl * 0.5f, loopL, springG[0], dampCoef, hpCoef);
+            tailR = springR.run (sr * 0.5f, loopR, springG[1], dampCoef, hpCoef);
+        }
+        else
+        {
+            const float* base = (mode == Plate) ? basePlate : baseRoom;
+            if (mode == Plate)
+            {
+                xl = apL2.process (apL1.process (xl, 4.3f * msToSamp, 0.65f), 6.7f * msToSamp, 0.65f);
+                xr = apR2.process (apR1.process (xr, 5.1f * msToSamp, 0.65f), 7.9f * msToSamp, 0.65f);
+            }
+            const float depth = (mode == Plate ? 0.0009f : 0.0004f) * (float) fs;
+
+            float d[N], v[N];
+            for (int i = 0; i < N; ++i)
+            {
+                const float mod = std::sin (phase[i]);
+                phase[i] += phaseInc[i];
+                if (phase[i] > juce::MathConstants<float>::twoPi) phase[i] -= juce::MathConstants<float>::twoPi;
+                const float len = base[i] * msToSamp * size + mod * depth;
+                d[i] = lines[(size_t) i].read (std::max (1.0f, len - 1.0f));
+                lp[(size_t) i] += dampCoef * (d[i] - lp[(size_t) i]);
+                v[i] = lp[(size_t) i] * gain[i];
+            }
+            hadamard (v);
+            for (int i = 0; i < N; ++i)
+            {
+                const float in = ((i & 1) ? xr : xl) * inSign[i] * 0.35f;
+                lines[(size_t) i].push (v[i] + in);
+            }
+            const auto& s = lp;
+            tailL = 0.5f * (s[0] - s[2] + s[4] - s[6]);
+            tailR = 0.5f * (s[1] - s[3] - s[5] + s[7]);
         }
 
-        hadamard (v);
-
-        for (int i = 0; i < N; ++i)
-        {
-            const float in = ((i & 1) ? xr : xl) * inSign[i] * 0.35f;
-            lines[(size_t) i].push (v[i] + in);
-        }
-
-        const auto& s = lp;
-        const float tailL = s[0] - s[2] + s[4] - s[6];
-        const float tailR = s[1] - s[3] - s[5] + s[7];
-        outL = 0.5f * tailL + params.earlyLevel * 0.35f * eL;
-        outR = 0.5f * tailR + params.earlyLevel * 0.35f * eR;
+        const float tg = typeGain[mode] * modeGain;
+        outL = tg * tailL + modeGain * params.earlyLevel * 0.35f * eL;
+        outR = tg * tailR + modeGain * params.earlyLevel * 0.35f * eR;
     }
 
+    static constexpr float springBaseMsL = 47.0f, springBaseMsR = 53.0f;
+
 private:
+    void updateGains()
+    {
+        const float rt = std::max (0.1f, params.decay) * rtScale[mode];
+        if (mode == Spring_)
+        {
+            const float k = 0.4f + 0.6f * params.size;
+            springG[0] = std::pow (10.0f, -3.0f * springBaseMsL * 0.001f * k / rt);
+            springG[1] = std::pow (10.0f, -3.0f * springBaseMsR * 0.001f * k / rt);
+            return;
+        }
+        const float* base = (mode == Plate) ? basePlate : baseRoom;
+        for (int i = 0; i < N; ++i)
+            gain[i] = std::pow (10.0f, -3.0f * base[i] * 0.001f * params.size / rt);
+    }
+
     static void hadamard (float* x)
     {
         for (int h = 1; h < N; h <<= 1)
@@ -205,17 +318,27 @@ private:
 
     double fs = 44100.0;
     Params params;
+    int mode = 0;
+    bool firstSet = true;
+    float modeGain = 1.0f, fadeStep = 0.001f;
     std::array<DelayLine, N> lines;
     DelayLine erL, erR, preL, preR;
+    Allpass apL1, apL2, apR1, apR2;
+    Spring springL, springR;
     std::array<float, N> lp {};
     float gain[N] {}, phase[N] {}, phaseInc[N] {};
-    float dampCoef = 0.5f, modDepth = 0;
+    float springG[2] {};
+    float dampCoef = 0.5f, hpCoef = 0.02f;
     juce::SmoothedValue<float> sizeSm, preSm;
 
     // line lengths (ms at size = 1): mutually "unrelated" values to avoid ringing
-    static constexpr float baseMs[N] = { 23.1f, 29.7f, 34.3f, 41.9f, 47.3f, 53.9f, 61.1f, 67.7f };
+    static constexpr float baseRoom[N]  = { 23.1f, 29.7f, 34.3f, 41.9f, 47.3f, 53.9f, 61.1f, 67.7f };
+    static constexpr float basePlate[N] = { 11.3f, 14.9f, 17.3f, 21.1f, 25.7f, 29.9f, 35.3f, 41.3f };
     static constexpr float inSign[N] = { 1, -1, 1, 1, -1, 1, -1, -1 };
     static constexpr float tapMsL[numTaps] = { 5.3f, 11.7f, 17.9f, 23.3f, 31.1f, 41.3f, 53.9f, 67.7f };
     static constexpr float tapMsR[numTaps] = { 7.1f, 13.1f, 19.7f, 27.7f, 35.9f, 45.7f, 59.3f, 73.1f };
+    // calibration (measured): decay-time correction and loudness match per type
+    static constexpr float rtScale[3]  = { 1.13f, 1.11f, 1.3f };
+    static constexpr float typeGain[3] = { 1.0f, 1.0f, 1.09f };
 };
 } // namespace clubverb
