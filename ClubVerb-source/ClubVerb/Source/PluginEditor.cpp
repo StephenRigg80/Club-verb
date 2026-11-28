@@ -3,7 +3,7 @@
 using namespace juce;
 
 ClubVerbEditor::ClubVerbEditor (ClubVerbProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), reverbDisplay (p.apvts), eqDisplay (p.apvts), typeSelector (p.apvts)
+    : AudioProcessorEditor (&p), proc (p), reverbDisplay (p.apvts), eqDisplay (p), typeSelector (p.apvts)
 {
     setLookAndFeel (&laf);
 
@@ -47,6 +47,12 @@ ClubVerbEditor::ClubVerbEditor (ClubVerbProcessor& p)
     addAndMakeVisible (eqDisplay);
     addAndMakeVisible (eqAllButton);
     eqAllButton.setColour (ToggleButton::tickColourId, ui::teal);
+    addAndMakeVisible (preButton);
+    addAndMakeVisible (postButton);
+    preButton.setColour (ToggleButton::tickColourId, ui::amber);
+    postButton.setColour (ToggleButton::tickColourId, Colours::white);
+    preAttach  = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "rtapre", preButton);
+    postAttach = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "rtapost", postButton);
     eqAllAttach = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "eqall", eqAllButton);
     setSize (860, 600);
 }
@@ -133,7 +139,9 @@ void ClubVerbEditor::resized()
     inner.removeFromTop (24);
     presetBox.setBounds (getWidth() - 14 - 250, 18, 250, 28);
     typeSelector.setBounds (reverbPanel.getRight() - 14 - 220, reverbPanel.getY() + 8, 220, 24);
-    eqAllButton.setBounds (eqPanel.getRight() - 170, eqPanel.getY() + 8, 156, 22);
+    eqAllButton.setBounds (eqPanel.getRight() - 14 - 124, eqPanel.getY() + 8, 124, 22);
+    postButton.setBounds (eqPanel.getRight() - 14 - 124 - 100, eqPanel.getY() + 8, 92, 22);
+    preButton.setBounds (eqPanel.getRight() - 14 - 124 - 100 - 90, eqPanel.getY() + 8, 82, 22);
     eqDisplay.setBounds (inner.removeFromLeft (270));
     inner.removeFromLeft (12);
     layoutGrid (eqKnobs, inner, 4);

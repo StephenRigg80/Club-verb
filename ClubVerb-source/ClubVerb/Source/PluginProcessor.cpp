@@ -40,6 +40,8 @@ AudioProcessorValueTreeState::ParameterLayout ClubVerbProcessor::createLayout()
     p.push_back (std::make_unique<FP> (ParameterID { "highshelf", 1 }, "High Shelf", NormalisableRange<float> (-12.0f, 12.0f, 0.1f), -3.0f, Attr().withStringFromValueFunction (dbText)));
     p.push_back (std::make_unique<FP> (ParameterID { "highcut", 1 }, "High Cut", skewed (2000.0f, 20000.0f, 8000.0f), 12000.0f, Attr().withStringFromValueFunction (hzText)));
     p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "eqall", 1 }, "EQ Dry Too", false));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "rtapre", 1 }, "Analyser Pre", true, AudioParameterBoolAttributes().withAutomatable (false)));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "rtapost", 1 }, "Analyser Post", true, AudioParameterBoolAttributes().withAutomatable (false)));
     p.push_back (std::make_unique<FP> (ParameterID { "output", 1 }, "Output", NormalisableRange<float> (-18.0f, 12.0f, 0.1f), 0.0f, Attr().withStringFromValueFunction (dbText)));
     return { p.begin(), p.end() };
 }
@@ -109,13 +111,19 @@ void ClubVerbProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
         float ol, orr;
         if (eqAll)
         {
-            ol  = eq (0, dl * (1.0f - mix) + wl * mix);
-            orr = eq (1, dr * (1.0f - mix) + wr * mix);
+            const float ml = dl * (1.0f - mix) + wl * mix, mr = dr * (1.0f - mix) + wr * mix;
+            ol  = eq (0, ml);
+            orr = eq (1, mr);
+            preEqTap.push (0.5f * (ml + mr));
+            postEqTap.push (0.5f * (ol + orr));
         }
         else
         {
-            ol  = dl * (1.0f - mix) + eq (0, wl) * mix;
-            orr = dr * (1.0f - mix) + eq (1, wr) * mix;
+            const float el = eq (0, wl), er = eq (1, wr);
+            preEqTap.push (0.5f * (wl + wr));      // what goes into the EQ: the reverb signal
+            postEqTap.push (0.5f * (el + er));     // what comes out of it
+            ol  = dl * (1.0f - mix) + el * mix;
+            orr = dr * (1.0f - mix) + er * mix;
         }
         l[i] = ol * og;
         r[i] = orr * og;

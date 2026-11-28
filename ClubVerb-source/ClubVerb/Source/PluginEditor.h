@@ -90,9 +90,10 @@ struct DisplayBase : public juce::Component, private juce::Timer
     explicit DisplayBase (juce::AudioProcessorValueTreeState& s) : apvts (s) { startTimerHz (30); }
     ~DisplayBase() override { stopTimer(); }
     float get (const char* id) const { return apvts.getRawParameterValue (id)->load(); }
+    virtual void update() {}
     juce::AudioProcessorValueTreeState& apvts;
 private:
-    void timerCallback() override { repaint(); }
+    void timerCallback() override { update(); repaint(); }
 };
 
 // Shows the reverb as it is set: early reflections, pre-delay and the decay slope (RT60).
@@ -185,13 +186,131 @@ struct ReverbDisplay : public DisplayBase
     }
 };
 
+// Minimal radix-2 FFT with a Hann window (so the plugin needs no extra JUCE module).
+struct SimpleFft
+{
+    static constexpr int N = 4096;
+    SimpleFft()
+    {
+        for (int i = 0; i < N; ++i)
+        {
+            win[(size_t) i] = 0.5f - 0.5f * std::cos (2.0f * juce::MathConstants<float>::pi * (float) i / (float) N);
+            int r = 0;
+            for (int b = 0, x = i; b < 12; ++b, x >>= 1) r = (r << 1) | (x & 1);
+            rev[(size_t) i] = r;
+        }
+        for (int k = 0; k < N / 2; ++k)
+        {
+            const float a = -2.0f * juce::MathConstants<float>::pi * (float) k / (float) N;
+            twRe[(size_t) k] = std::cos (a); twIm[(size_t) k] = std::sin (a);
+        }
+    }
+    // in: N samples; mag: N/2 magnitudes. Un-normalised: a sine of amplitude A gives A*N/4.
+    void magnitudes (const float* in, float* mag)
+    {
+        for (int i = 0; i < N; ++i) { re[(size_t) rev[(size_t) i]] = in[i] * win[(size_t) i]; im[(size_t) rev[(size_t) i]] = 0.0f; }
+        for (int len = 2; len <= N; len <<= 1)
+        {
+            const int half = len / 2, step = N / len;
+            for (int i = 0; i < N; i += len)
+                for (int j = 0; j < half; ++j)
+                {
+                    const float wr = twRe[(size_t) (j * step)], wi = twIm[(size_t) (j * step)];
+                    const size_t a = (size_t) (i + j), b = (size_t) (i + j + half);
+                    const float vr = re[b] * wr - im[b] * wi, vi = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - vr; im[b] = im[a] - vi;
+                    re[a] += vr;        im[a] += vi;
+                }
+        }
+        for (int k = 0; k < N / 2; ++k) mag[k] = std::sqrt (re[(size_t) k] * re[(size_t) k] + im[(size_t) k] * im[(size_t) k]);
+    }
+    std::array<float, N> win {}, re {}, im {}, twRe {}, twIm {};
+    std::array<int, N> rev {};
+};
+
 // Live, interactive EQ graph (the five filters after the reverb, combined).
 // Drag a point to change it: low cut / high cut move sideways, shelves move up and down,
 // the mid point moves both ways, mouse wheel over it changes Q, double-click resets a point.
 struct EqDisplay : public DisplayBase
 {
-    using DisplayBase::DisplayBase;
+    explicit EqDisplay (ClubVerbProcessor& p) : DisplayBase (p.apvts), proc (p)
+    {
+        preDb.fill (-120.0f); postDb.fill (-120.0f);
+    }
     static constexpr float range = 15.0f;
+
+    // ---- real-time analyser ---------------------------------------------------------
+    static constexpr int fftSize = SimpleFft::N, numPts = 160;
+    static constexpr float dbTop = -10.0f, dbBottom = -100.0f;
+
+    void update() override
+    {
+        const bool wantPre = get ("rtapre") > 0.5f, wantPost = get ("rtapost") > 0.5f;
+        if (wantPre)  analyse (proc.preEqTap, preDb, lastPrePos); else { preDb.fill (-120.0f);  lastPrePos = proc.preEqTap.pos.load(); }
+        if (wantPost) analyse (proc.postEqTap, postDb, lastPostPos); else { postDb.fill (-120.0f); lastPostPos = proc.postEqTap.pos.load(); }
+    }
+
+    void analyse (const ClubVerbProcessor::TapBuffer& tap, std::array<float, numPts>& out, uint32_t& lastPos)
+    {
+        const uint32_t pos = tap.pos.load (std::memory_order_acquire);
+        const bool active = (pos != lastPos);
+        lastPos = pos;
+        if (! active) { for (auto& v : out) v = std::max (-120.0f, v - 2.5f); return; }   // no audio: fade away
+
+        tap.copyLatest (scratch.data(), fftSize);
+        fft.magnitudes (scratch.data(), mags.data());
+
+        const int nb = fftSize / 2;
+        cum[0] = 0.0;
+        for (int k = 0; k < nb; ++k)
+        {
+            const double a = (double) mags[(size_t) k] * 4.0 / fftSize;   // sine of amplitude A -> A
+            cum[(size_t) k + 1] = cum[(size_t) k] + a * a / 1.5;             // /1.5 = Hann noise bandwidth, so a full-scale sine reads 0 dB
+        }
+        const double binHz = std::max (1.0, proc.getCurrentSampleRate()) / fftSize;
+        auto C = [&] (double idx)
+        {
+            idx = juce::jlimit (0.0, (double) nb, idx);
+            const int i = (int) idx;
+            return i >= nb ? cum[(size_t) nb] : cum[(size_t) i] + (cum[(size_t) i + 1] - cum[(size_t) i]) * (idx - i);
+        };
+        const double half = std::pow (2.0, 1.0 / 12.0);   // each point is a 1/6-octave band
+        for (int i = 0; i < numPts; ++i)
+        {
+            const double hz = 20.0 * std::pow (1000.0, (double) i / (numPts - 1));
+            const double power = C (hz * half / binHz) - C (hz / half / binHz);
+            const float db = (float) (10.0 * std::log10 (std::max (power, 1.0e-12)));
+            out[(size_t) i] += (db - out[(size_t) i]) * (db > out[(size_t) i] ? 0.6f : 0.15f);   // fast attack, slower release
+        }
+    }
+
+    void drawSpectrum (juce::Graphics& g, const std::array<float, numPts>& a, juce::Rectangle<float> plot, juce::Colour col) const
+    {
+        using namespace juce;
+        if (a[0] < -119.0f && a[numPts / 2] < -119.0f && a[numPts - 1] < -119.0f) return;
+        Path line;
+        for (int i = 0; i < numPts; ++i)
+        {
+            const float x = plot.getX() + plot.getWidth() * (float) i / (numPts - 1);
+            const float t = jlimit (0.0f, 1.0f, (a[(size_t) i] - dbBottom) / (dbTop - dbBottom));
+            const float y = plot.getBottom() - plot.getHeight() * t;
+            if (i == 0) line.startNewSubPath (x, y); else line.lineTo (x, y);
+        }
+        Path fill (line);
+        fill.lineTo (plot.getRight(), plot.getBottom()); fill.lineTo (plot.getX(), plot.getBottom()); fill.closeSubPath();
+        g.setGradientFill (ColourGradient (col.withAlpha (0.20f), 0, plot.getY(), col.withAlpha (0.02f), 0, plot.getBottom(), false));
+        g.fillPath (fill);
+        g.setColour (col.withAlpha (0.75f));
+        g.strokePath (line, PathStrokeType (1.4f, PathStrokeType::curved, PathStrokeType::rounded));
+    }
+
+    ClubVerbProcessor& proc;
+    SimpleFft fft;
+    std::vector<float> scratch = std::vector<float> ((size_t) fftSize, 0.0f), mags = std::vector<float> ((size_t) fftSize / 2, 0.0f);
+    std::vector<double> cum = std::vector<double> ((size_t) fftSize / 2 + 1, 0.0);
+    std::array<float, numPts> preDb, postDb;
+    uint32_t lastPrePos = 0, lastPostPos = 0;
+    // ----------------------------------------------------------------------------------
 
     static double mag (const clubverb::Biquad& b, double w)
     {
@@ -343,6 +462,21 @@ struct EqDisplay : public DisplayBase
                         Rectangle<float> (X (hz) + 2.0f, foot.getY(), 30.0f, foot.getHeight()), Justification::centredLeft);
         }
 
+        // analysers: before the EQ in amber, after it in white (dBFS scale on the right edge)
+        const bool showPre = get ("rtapre") > 0.5f, showPost = get ("rtapost") > 0.5f;
+        if (showPre || showPost)
+        {
+            g.setFont (FontOptions (8.5f));
+            g.setColour (Colours::white.withAlpha (0.22f));
+            for (float db : { -20.0f, -40.0f, -60.0f, -80.0f })
+            {
+                const float y = plot.getBottom() - plot.getHeight() * (db - dbBottom) / (dbTop - dbBottom);
+                g.drawText (String ((int) db), Rectangle<float> (plot.getRight() - 24.0f, y - 10.0f, 22.0f, 10.0f), Justification::centredRight);
+            }
+        }
+        if (showPre)  drawSpectrum (g, preDb, plot, ui::amber);
+        if (showPost) drawSpectrum (g, postDb, plot, Colours::white);
+
         Path curve;
         const int n = 240;
         for (int i = 0; i < n; ++i)
@@ -465,7 +599,8 @@ private:
     ui::EqDisplay eqDisplay;
     ui::TypeSelector typeSelector;
     juce::ComboBox presetBox;
-    juce::ToggleButton eqAllButton { "EQ DRY TOO" };
+    juce::ToggleButton eqAllButton { "EQ DRY TOO" }, preButton { "PRE" }, postButton { "POST" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> preAttach, postAttach;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> eqAllAttach;
     juce::Rectangle<int> reverbPanel, eqPanel;
 
