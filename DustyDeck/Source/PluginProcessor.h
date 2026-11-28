@@ -72,7 +72,7 @@ private:
     {
         deck::Oversampler2x os;
         deck::DelayLine dry, wob;
-        deck::Biquad bass, treble;
+        deck::Biquad bass, treble, pre, post1, post2;   // pre/post: the character of each type
         deck::DcBlocker dc;
         deck::Hiss hiss;
     };

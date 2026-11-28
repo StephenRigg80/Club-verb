@@ -141,22 +141,23 @@ inline float saturate (Sat type, float x, float bias)
     const float b = bias * 0.6f;
     switch (type)
     {
-        case Sat::Tape:   // smooth, symmetric-ish tanh with adjustable asymmetry
+        case Sat::Tape:   // smooth tanh: soft, mostly gentle 3rd harmonic. (Bias adds even harmonics.)
             return std::tanh (x + b) - std::tanh (b);
-        case Sat::Tube:   // asymmetric: positive half saturates later than negative -> even harmonics
+        case Sat::Tube:   // asymmetric + an even-order term: lots of 2nd harmonic at every level, "warm octave"
         {
-            const float v = x + b;
-            const float y = v >= 0.0f ? 1.0f - std::exp (-v) : -(1.0f - std::exp (1.4f * v)) / 1.4f;
-            return y - (b >= 0.0f ? 1.0f - std::exp (-b) : -(1.0f - std::exp (1.4f * b)) / 1.4f);
+            auto f = [] (float v)
+            {
+                const float t = std::tanh (v);
+                return (v >= 0.0f ? 1.0f - std::exp (-v) : -(1.0f - std::exp (2.2f * v)) / 2.2f) + 0.22f * t * t;
+            };
+            const float off = 0.35f + b;
+            const float slope = std::exp (-std::max (0.0f, off)) + 0.44f * std::tanh (off) * (1.0f - std::tanh (off) * std::tanh (off));
+            return (f (x + off) - f (off)) / slope;
         }
-        default:          // hard-knee clipper (p-norm), tight and gritty
+        default:          // hard-knee clipper: rich odd harmonics, bright and gritty
         {
-            const float v = x + b;
-            const float a = std::abs (v), a2 = a * a;
-            const float y = v / std::sqrt (std::sqrt (1.0f + a2 * a2));
-            const float bb = std::abs (b);
-            const float yb = b / std::sqrt (std::sqrt (1.0f + bb * bb * bb * bb));
-            return y - yb;
+            auto f = [] (float v) { const float a = std::abs (v), a2 = a * a, a4 = a2 * a2; return v / std::pow (1.0f + a4 * a4, 0.125f); };
+            return f (x + b) - f (b);
         }
     }
 }

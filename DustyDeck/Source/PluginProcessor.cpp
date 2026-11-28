@@ -3,6 +3,8 @@
 
 using namespace juce;
 
+static constexpr float typeTrimDb[3] = { 0.0f, 0.9f, -0.7f };   // loudness match between types (measured)
+
 static String dbText (float v, int) { return String (v, 1) + " dB"; }
 static String pctText (float v, int) { return String (roundToInt (v * 100.0f)) + " %"; }
 static String biasText (float v, int) { return (v > 0.005f ? "+" : "") + String (roundToInt (v * 100.0f)) + " %"; }
@@ -43,7 +45,7 @@ void DustyDeckProcessor::prepareToPlay (double sampleRate, int)
     sr = sampleRate;
     for (auto& c : ch)
     {
-        c.os.reset(); c.dc.reset(); c.bass.reset(); c.treble.reset();
+        c.os.reset(); c.dc.reset(); c.bass.reset(); c.treble.reset(); c.pre.reset(); c.post1.reset(); c.post2.reset();
         c.dry.prepare (latency + 8);
         c.wob.prepare ((int) (0.03 * sr));
         c.dry.clear(); c.wob.clear();
@@ -66,11 +68,29 @@ void DustyDeckProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
 
     const auto type = (deck::Sat) jlimit (0, 2, (int) (param ("type") + 0.5f));
     const float bassDb = param ("bass"), trebleDb = param ("treble");
+    using BT = deck::Biquad::Type;
     for (auto& c : ch)
     {
-        c.bass.set (deck::Biquad::Type::LowShelf, sr, 120.0, 0.7071, bassDb);
-        c.treble.set (deck::Biquad::Type::HighShelf, sr, 6000.0, 0.7071, trebleDb);
+        c.bass.set (BT::LowShelf, sr, 120.0, 0.7071, bassDb);
+        c.treble.set (BT::HighShelf, sr, 6000.0, 0.7071, trebleDb);
+        // the character of each type: what goes into the saturator and how the result is voiced
+        switch (type)
+        {
+            case deck::Sat::Tape:    // dull, warm: highs roll off, low "head bump"
+                c.pre.set (BT::HighShelf, sr, 1500.0, 0.7071, 0.0);
+                c.post1.set (BT::LowPass, sr, 7000.0, 0.7071, 0.0);
+                c.post2.set (BT::LowShelf, sr, 90.0, 0.7071, 2.5); break;
+            case deck::Sat::Tube:    // round and full: smooth top, fat lows
+                c.pre.set (BT::HighShelf, sr, 1500.0, 0.7071, 0.0);
+                c.post1.set (BT::HighShelf, sr, 7000.0, 0.7071, -3.0);
+                c.post2.set (BT::LowShelf, sr, 150.0, 0.7071, 1.5); break;
+            default:                 // Crunch: highs pushed into the clipper -> bright and biting
+                c.pre.set (BT::HighShelf, sr, 1500.0, 0.7071, 8.0);
+                c.post1.set (BT::HighShelf, sr, 5000.0, 0.7071, -3.0);
+                c.post2.set (BT::LowShelf, sr, 200.0, 0.7071, 0.0); break;
+        }
     }
+    const float trim = Decibels::decibelsToGain (typeTrimDb[(int) type]);
     driveSm.setTargetValue (Decibels::decibelsToGain (param ("drive")));
     mixSm.setTargetValue (param ("mix"));
     outSm.setTargetValue (Decibels::decibelsToGain (param ("output")));
@@ -107,12 +127,13 @@ void DustyDeckProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
             s.dry.push (in);
             const float dry = s.dry.tap (latency);
 
-            const float x = in * drive;
+            const float x = s.pre.process (in) * drive;
             sumSq += (double) x * x;
             float a, b;
             s.os.up (x, a, b);
             float y = s.os.down (deck::saturate (type, a, bias), deck::saturate (type, b, bias));
-            y = s.dc.process (y) * makeup;
+            y = s.dc.process (y) * makeup * trim;
+            y = s.post2.process (s.post1.process (y));
             y = s.treble.process (s.bass.process (y));
             s.wob.push (y);
             y = s.wob.readHermite (delaySamples);
