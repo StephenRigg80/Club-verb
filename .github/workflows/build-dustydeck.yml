@@ -1,0 +1,46 @@
+name: Build Dusty Deck (VST3)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'DustyDeck/**'
+      - '.github/workflows/build-dustydeck.yml'
+
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: brew install ninja
+      - name: Configure universal build for Apple Silicon and Intel
+        run: cmake -S DustyDeck -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Ad-hoc sign and zip
+        run: |
+          cd build/DustyDeck_artefacts/Release/VST3
+          codesign --force --deep -s - "Dusty Deck.vst3"
+          ditto -c -k --sequesterRsrc --keepParent "Dusty Deck.vst3" "$GITHUB_WORKSPACE/DustyDeck-macOS-VST3.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DustyDeck-macOS-VST3
+          path: DustyDeck-macOS-VST3.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S DustyDeck -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Zip
+        shell: pwsh
+        run: |
+          cd build/DustyDeck_artefacts/Release/VST3
+          Compress-Archive -Path "Dusty Deck.vst3" -DestinationPath "$env:GITHUB_WORKSPACE/DustyDeck-Windows-VST3.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DustyDeck-Windows-VST3
+          path: DustyDeck-Windows-VST3.zip
