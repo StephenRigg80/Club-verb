@@ -1,1 +1,45 @@
+name: Build Pressure
 
+on:
+  push:
+    paths:
+      - 'Pressure/**'
+      - '.github/workflows/build-pressure.yml'
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S Pressure -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+      - name: Build
+        run: cmake --build build --config Release -j 4
+      - name: Sign and zip
+        run: |
+          VST=$(find build -name "Pressure.vst3" -type d | head -1)
+          codesign --force --deep -s - "$VST"
+          ditto -c -k --keepParent "$VST" Pressure-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pressure-macOS
+          path: Pressure-macOS.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S Pressure -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release -j 4
+      - name: Zip
+        shell: pwsh
+        run: |
+          $vst = Get-ChildItem -Path build -Recurse -Directory -Filter "Pressure.vst3" | Select-Object -First 1
+          Compress-Archive -Path $vst.FullName -DestinationPath Pressure-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pressure-Windows
+          path: Pressure-Windows.zip
